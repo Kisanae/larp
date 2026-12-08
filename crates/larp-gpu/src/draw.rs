@@ -969,6 +969,11 @@ struct Built {
     /// the byte offset there.
     chunk: usize,
     offset: u64,
+    /// Whether any word written to scratch for this list had a non-zero
+    /// raw-view alignment shift packed into bits 29..30. Stages that read
+    /// unpacked words (`!plan.packed_shifts`) fall back to `Source::Own` when
+    /// this is set.
+    has_shift: bool,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
@@ -1048,6 +1053,7 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.has_shift = false;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1704,6 +1710,18 @@ struct Picks {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// Spatial bucket index (1 MiB buckets) of active keys in `by_watch` with
+    /// `end - start <= WATCH_LARGE`, so per-frame `heap_buffers` change checks
+    /// visit only buckets overlapping `changes` instead of scanning all tens of
+    /// thousands of watched ranges.
+    by_bucket: std::collections::BTreeMap<u64, crate::host::FastSet<(u64, u64)>>,
+    /// Active keys in `by_watch` with `end - start > WATCH_LARGE` (typically a
+    /// tiny handful such as the graphics heap).
+    large_watches: crate::host::FastSet<(u64, u64)>,
+    /// Reusable scratch set for deduplicating watched ranges visited across
+    /// multiple buckets or disjoint `changes` intervals in [`Picks::slots_meeting`],
+    /// avoiding fresh per-pass heap allocations.
+    seen_watches: crate::host::FastSet<(u64, u64)>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1750,7 +1768,128 @@ fn forget_heap_at(host_ptr: usize) {
     drop(gone);
 }
 
+/// Bucket granularity (1 MiB) and large-range threshold (4 MiB) for `Picks::by_bucket`.
+const WATCH_BUCKET_SHIFT: u32 = 20;
+const WATCH_LARGE: u64 = 4 << WATCH_BUCKET_SHIFT;
+
 impl Picks {
+    fn index_watch(&mut self, watch: (u64, u64)) {
+        let (start, end) = watch;
+        if end <= start {
+            return;
+        }
+        if end - start > WATCH_LARGE {
+            self.large_watches.insert(watch);
+        } else {
+            let b0 = start >> WATCH_BUCKET_SHIFT;
+            let b1 = (end - 1) >> WATCH_BUCKET_SHIFT;
+            for b in b0..=b1 {
+                self.by_bucket.entry(b).or_default().insert(watch);
+            }
+        }
+    }
+
+    fn unindex_watch(&mut self, watch: (u64, u64)) {
+        let (start, end) = watch;
+        if end <= start {
+            return;
+        }
+        if end - start > WATCH_LARGE {
+            self.large_watches.remove(&watch);
+        } else {
+            let b0 = start >> WATCH_BUCKET_SHIFT;
+            let b1 = (end - 1) >> WATCH_BUCKET_SHIFT;
+            for b in b0..=b1 {
+                let empty = if let Some(set) = self.by_bucket.get_mut(&b) {
+                    set.remove(&watch);
+                    set.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.by_bucket.remove(&b);
+                }
+            }
+        }
+    }
+
+    /// Appends every slot whose watched range meets any range in `changes`
+    /// (which must be sorted and disjoint, as returned by [`joined`]),
+    /// visiting each matching watched range at most once (matching the prior
+    /// linear scan so `out` and `why[2]` are never inflated by multi-bucket or
+    /// multi-change duplicates).
+    fn slots_meeting(&mut self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
+        if changes.is_empty() || self.by_watch.is_empty() {
+            return;
+        }
+        for &watch in &self.large_watches {
+            if meets(changes, watch)
+                && let Some(at) = self.by_watch.get(&watch)
+            {
+                out.extend(at.iter().copied());
+            }
+        }
+        if self.by_bucket.is_empty() {
+            return;
+        }
+        // Single-range, single-bucket fast path: `by_bucket[b0]` is a set and
+        // is disjoint from `large_watches`, so every matching watch is already
+        // visited at most once without touching `seen_watches`.
+        if let &[(c_start, c_end)] = changes {
+            if c_end <= c_start {
+                return;
+            }
+            let b0 = c_start >> WATCH_BUCKET_SHIFT;
+            let b1 = (c_end - 1) >> WATCH_BUCKET_SHIFT;
+            if b0 == b1 {
+                if let Some(set) = self.by_bucket.get(&b0) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.seen_watches.clear();
+        for &(c_start, c_end) in changes {
+            if c_end <= c_start {
+                continue;
+            }
+            let b0 = c_start >> WATCH_BUCKET_SHIFT;
+            let b1 = (c_end - 1) >> WATCH_BUCKET_SHIFT;
+            if b0 == b1 {
+                if let Some(set) = self.by_bucket.get(&b0) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && self.seen_watches.insert(watch)
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+            } else {
+                for (_, set) in self.by_bucket.range(b0..=b1) {
+                    for &watch in set {
+                        if watch.0 < c_end
+                            && watch.1 > c_start
+                            && self.seen_watches.insert(watch)
+                            && let Some(at) = self.by_watch.get(&watch)
+                        {
+                            out.extend(at.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -1773,11 +1912,19 @@ impl Picks {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+        let emptied = if let Some(at) = self.by_watch.get_mut(&was.watch) {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if emptied {
+            self.unindex_watch(was.watch);
         }
         Some(was)
     }
@@ -1796,7 +1943,22 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let watch = picked.watch;
+        let is_new = match self.by_watch.entry(watch) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().insert(slot);
+                false
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut set = std::collections::BTreeSet::new();
+                set.insert(slot);
+                v.insert(set);
+                true
+            }
+        };
+        if is_new {
+            self.index_watch(watch);
+        }
         self.slots.insert(slot, picked);
     }
 
@@ -3300,8 +3462,7 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep_pair(&p.pso, &p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3830,11 +3991,7 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.slots_meeting(&changes, &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -5351,7 +5508,7 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if twins.is_empty() && viewed.is_empty() && reach as usize <= len && (plan.packed_shifts || !built.has_shift) {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -5424,7 +5581,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset, _) = self.put(list, heap_key, host, words, plan.packed_shifts)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -5447,14 +5604,14 @@ impl State {
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
                 {
-                    let from: &[u32] = match p.source {
-                        Source::Table(table) => &self.built_ref(compute, table).words,
-                        Source::Own(start) => &words[start..start + p.len],
+                    let (from, pack): (&[u32], bool) = match p.source {
+                        Source::Table(table) => (&self.built_ref(compute, table).words, true),
+                        Source::Own(start) => (&words[start..start + p.len], plan.packed_shifts),
                     };
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    unsafe { write_table_words(to.add(at), from, host.shifts_held(), pack) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
@@ -5644,7 +5801,7 @@ impl State {
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                (built.chunk, built.offset, built.has_shift) = self.put(list, heap_key, host, &built.words, true)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -5690,12 +5847,12 @@ impl State {
                 *e = walked(*e, &entry);
             }
             built.owe();
-            if changed {
-                let Some(place) = self.put(list, heap_key, host, &built.words) else {
+            if changed || built.has_shift || words_have_shift(host.shifts_held(), &built.words) {
+                let Some(place) = self.put(list, heap_key, host, &built.words, true) else {
                     built.made = false;
                     return None;
                 };
-                (built.chunk, built.offset) = place;
+                (built.chunk, built.offset, built.has_shift) = place;
             }
             built.counts = now;
             return Some(());
@@ -5926,19 +6083,21 @@ impl State {
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk and byte offset.
+    /// their chunk, byte offset, and whether any packed word carried a
+    /// non-zero raw-view alignment shift.
     fn put(
         &mut self,
         list: &HostList,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
-    ) -> Option<(usize, u64)> {
+        pack_shifts: bool,
+    ) -> Option<(usize, u64, bool)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
-        Some((chunk, offset))
+        let has_shift = unsafe { write_table_words(to, words, host.shifts_held(), pack_shifts) };
+        Some((chunk, offset, has_shift))
     }
 
     /// The word a table's list holds for the record at `handle`, an entry
@@ -7856,6 +8015,62 @@ mod fixed_state_tests {
     }
 }
 
+/// Writes descriptor-table `words` into upload scratch memory at `to`.
+/// When `pack_shifts` is true and `shifts` is present, packs bits 2..3 of
+/// each slot's raw-view alignment shift (0, 4, 8 or 12 bytes) into bits
+/// 29..30 of non-`BYTES_IN_HEAP` words (`SLOT_TABLES` layout). Returns
+/// whether any written word received a non-zero packed shift.
+///
+/// # Safety
+/// `to` must point to writable memory for at least `words.len()` `u32`s,
+/// non-overlapping with `words`.
+unsafe fn write_table_words(
+    to: *mut u32,
+    words: &[u32],
+    shifts: Option<&[std::sync::atomic::AtomicU8]>,
+    pack_shifts: bool,
+) -> bool {
+    if !pack_shifts {
+        // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        return false;
+    }
+    let Some(shifts) = shifts else {
+        // SAFETY: caller guarantees valid non-overlapping room for `words.len()`.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        return false;
+    };
+    let mut any_shift = false;
+    for (i, &w) in words.iter().enumerate() {
+        let packed = if w & larp_shader::emit::BYTES_IN_HEAP != 0 {
+            w
+        } else {
+            let shift = shifts
+                .get(w as usize)
+                .map_or(0u32, |s| u32::from(s.load(Ordering::Relaxed)) & 0xC);
+            any_shift |= shift != 0;
+            w | (shift << 27)
+        };
+        // SAFETY: `i < words.len()`, within caller-guaranteed room at `to`.
+        unsafe { to.add(i).write(packed) };
+    }
+    any_shift
+}
+
+/// Whether any non-`BYTES_IN_HEAP` slot in `words` currently has a non-zero
+/// raw-view alignment shift in `shifts`.
+fn words_have_shift(shifts: Option<&[std::sync::atomic::AtomicU8]>, words: &[u32]) -> bool {
+    let Some(shifts) = shifts else {
+        return false;
+    };
+    words.iter().any(|&w| {
+        w & larp_shader::emit::BYTES_IN_HEAP == 0
+            && shifts
+                .get(w as usize)
+                .is_some_and(|s| s.load(Ordering::Relaxed) & 0xC != 0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7928,6 +8143,53 @@ mod tests {
     }
 
     #[test]
+    fn write_table_words_packs_shifts_and_preserves_in_heap_and_structure_flags() {
+        use std::sync::atomic::AtomicU8;
+        let shifts: Vec<AtomicU8> = vec![
+            AtomicU8::new(0),
+            AtomicU8::new(4),
+            AtomicU8::new(8),
+            AtomicU8::new(12),
+            AtomicU8::new(larp_shader::emit::SHIFT_STRUCTURE as u8),
+        ];
+        let in_heap = larp_shader::emit::BYTES_IN_HEAP | 0x1234;
+        let words = [0, 1, 2, 3, 4, in_heap, 99];
+        let mut out = [0u32; 7];
+
+        // Packed mode: slots 1..=3 get shifts 4/8/12 in bits 29..30; structure
+        // flag (0x80) masks to 0; BYTES_IN_HEAP and out-of-range slots are untouched.
+        let has_shift = unsafe { write_table_words(out.as_mut_ptr(), &words, Some(&shifts), true) };
+        assert!(has_shift);
+        assert!(words_have_shift(Some(&shifts), &words));
+        assert_eq!(out[0], 0);
+        assert_eq!(out[1], 1 | (4 << 27));
+        assert_eq!(out[2], 2 | (8 << 27));
+        assert_eq!(out[3], 3 | (12 << 27));
+        assert_eq!(out[4], 4);
+        assert_eq!(out[5], in_heap);
+        assert_eq!(out[6], 99);
+        for (slot, expected_shift) in [(0u32, 0u32), (1, 4), (2, 8), (3, 12), (4, 0)] {
+            let w = out[slot as usize];
+            assert_eq!(w & larp_shader::emit::TABLE_SLOT_MASK, slot);
+            assert_eq!((w >> 27) & 12, expected_shift);
+        }
+
+        // Unpacked mode (HLSL replacements): words copied verbatim.
+        let mut raw = [0u32; 7];
+        let has_raw_shift = unsafe { write_table_words(raw.as_mut_ptr(), &words, Some(&shifts), false) };
+        assert!(!has_raw_shift);
+        assert_eq!(raw, words);
+
+        // Zero-shift table reports has_shift == false.
+        let plain_words = [0, 4, in_heap];
+        let mut plain_out = [0u32; 3];
+        let plain_shift = unsafe { write_table_words(plain_out.as_mut_ptr(), &plain_words, Some(&shifts), true) };
+        assert!(!plain_shift);
+        assert!(!words_have_shift(Some(&shifts), &plain_words));
+        assert_eq!(plain_out, plain_words);
+    }
+
+    #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
         {
@@ -7993,5 +8255,89 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod watch_bucket_tests {
+    use super::*;
+
+    #[test]
+    fn picks_slots_meeting_matches_linear_reference() {
+        let mut picks = Picks::default();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Insert 600 slots across small, cross-bucket, and >4 MiB large watched ranges.
+        for slot in 0..600u32 {
+            let base = (next() % 64) << 19; // spans 0..32 MiB
+            let len = match slot % 10 {
+                0 => (5 + (next() % 8)) << 20, // large > 4 MiB
+                1 => (1 + (next() % 4)) << 20, // multi-bucket <= 4 MiB
+                _ => 64 + (next() % (1 << 19)), // small
+            };
+            picks.put(slot, Picked { copy: None, watch: (base, base + len), entry: None });
+        }
+        // Remove 150 slots to test unindexing.
+        for slot in (0..600u32).step_by(4) {
+            picks.take(slot);
+        }
+        // 200 randomized multi-range change queries compared against linear reference.
+        for _ in 0..200 {
+            let n_changes = 1 + (next() % 8) as usize;
+            let mut raw = Vec::with_capacity(n_changes);
+            for _ in 0..n_changes {
+                let s = (next() % 64) << 19;
+                let l = 1 + (next() % (6 << 20));
+                raw.push((s, s + l));
+            }
+            let changes = joined(raw);
+            let mut got = Vec::new();
+            picks.slots_meeting(&changes, &mut got);
+            got.sort_unstable();
+            let mut expected = Vec::new();
+            for (watch, at) in &picks.by_watch {
+                if meets(&changes, *watch) {
+                    expected.extend(at.iter().copied());
+                }
+            }
+            expected.sort_unstable();
+            // Assert exact multiplicity (no dedup) so every matching watch is
+            // proven to be emitted once, matching the linear scan and `why[2]`.
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn slots_meeting_dedups_multi_bucket_watch_across_multiple_changes() {
+        let mut picks = Picks::default();
+        // A 4 MiB watched range starting halfway into bucket 0 spans 5 buckets
+        // (buckets 0..=4) while staying <= WATCH_LARGE.
+        let watch = (512 << 10, (512 << 10) + WATCH_LARGE);
+        for slot in 0..64u32 {
+            picks.put(slot, Picked { copy: None, watch, entry: None });
+        }
+        // Five disjoint change intervals, one inside each spanned bucket.
+        let changes = joined(vec![
+            (600 << 10, 700 << 10),
+            ((1 << 20) + 100, (1 << 20) + 200),
+            ((2 << 20) + 100, (2 << 20) + 200),
+            ((3 << 20) + 100, (3 << 20) + 200),
+            ((4 << 20) + 100, (4 << 20) + 200),
+        ]);
+        let mut got = Vec::new();
+        picks.slots_meeting(&changes, &mut got);
+        assert_eq!(got.len(), 64, "multi-bucket watch must be emitted once, not once per hit bucket/change");
+        let cap_after_first = picks.seen_watches.capacity();
+        assert!(cap_after_first > 0);
+        // Subsequent pass reuses `seen_watches` without growing/allocating anew.
+        got.clear();
+        picks.slots_meeting(&changes, &mut got);
+        assert_eq!(got.len(), 64);
+        assert_eq!(picks.seen_watches.capacity(), cap_after_first);
     }
 }

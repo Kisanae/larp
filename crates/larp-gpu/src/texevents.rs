@@ -95,11 +95,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
+use crate::host::FastMap;
 
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
@@ -711,22 +712,22 @@ struct Registry {
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    by_handle: FastMap<u64, Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
+    written: FastMap<u64, u64>,
     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: FastMap<u64, (Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
-    waiting: BTreeMap<u64, Vec<Entry>>,
+    waiting: FastMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
@@ -786,10 +787,10 @@ impl Registry {
     }
 }
 
-static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+static REGISTRY: parking_lot::Mutex<Option<Registry>> = parking_lot::Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = REGISTRY.lock();
     f(g.get_or_insert_with(Registry::default))
 }
 
@@ -1084,7 +1085,7 @@ impl Queue {
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = QUEUE.lock();
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
@@ -1095,7 +1096,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
     };
     let made = make_upload(want)?;
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = QUEUE.lock();
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
@@ -1109,15 +1110,15 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     Some(r)
 }
 
-static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+static QUEUE: parking_lot::Mutex<Option<Queue>> = parking_lot::Mutex::new(None);
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = QUEUE.lock();
     f(g.get_or_insert_with(Queue::default))
 }
 
 /// One event at a time: its registry decision, host texture and upload.
-static EVENT: Mutex<()> = Mutex::new(());
+static EVENT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1296,7 +1297,7 @@ pub(crate) fn placed(view: &View) {
     // (Thousands a second while the title streams: the profile's long
     // frames are runs of these.)
     let _zone = larp_tracy::zone!("texture events: a view placed");
-    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = EVENT.lock();
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let address = address(desc);
@@ -1584,6 +1585,11 @@ impl Found {
         Found { texture: Err(miss), miss: count, clamped: false }
     }
 
+    /// Whether a texture was found in the registry (and noted on the slot).
+    pub(crate) fn is_ok(&self) -> bool {
+        self.texture.is_ok()
+    }
+
     /// The texture and the view words, counted.
     pub(crate) fn take(self) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
         if self.clamped {
@@ -1755,7 +1761,8 @@ impl Held {
     }
 }
 
-static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
+static HELD: LazyLock<parking_lot::Mutex<FastMap<u64, Held>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(FastMap::default()));
 /// How many [`HELD`] has: with none, a making does not take its lock.
 static HOLDING: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -1763,8 +1770,8 @@ static HOLDING: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+fn held() -> parking_lot::MutexGuard<'static, FastMap<u64, Held>> {
+    HELD.lock()
 }
 
 /// What [`hold`] decided for a making of a registry record.
@@ -2190,7 +2197,7 @@ pub(crate) fn due() -> Vec<u64> {
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
 /// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+static LINGER: parking_lot::Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = parking_lot::Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture: the title's own wait between a
@@ -2207,10 +2214,27 @@ const LINGER_FRAMES: u64 = 2;
 /// held on it until its copy runs before every reader), or else until
 /// submission `number` and every one before it have finished and
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
+#[allow(dead_code)]
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER.lock().push((number, crate::frame::current(), handle, hosted));
     LINGERING.fetch_add(1, Relaxed);
+}
+
+/// Batched [`linger`] for a whole drain of `unbind`, acquiring `LINGER` once.
+pub(crate) fn linger_batch(unbind: Vec<(u64, Arc<Hosted>)>, number: u64) {
+    if unbind.is_empty() {
+        return;
+    }
+    let count = unbind.len() as u64;
+    let frame = crate::frame::current();
+    add(LINGER_BEGUN, count);
+    let mut all = LINGER.lock();
+    all.reserve(unbind.len());
+    for (handle, hosted) in unbind {
+        all.push((number, frame, handle, hosted));
+    }
+    LINGERING.fetch_add(count, Relaxed);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
@@ -2228,7 +2252,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
-        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = LINGER.lock();
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
@@ -2435,7 +2459,8 @@ struct Freed {
 
 /// By title slot. Lock order: the registry's lock, and [`HELD`]'s and
 /// [`LINGER`]'s, before this one; none of the layer's is taken under it.
-static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
+static FREED: LazyLock<parking_lot::Mutex<FastMap<u64, Freed>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(FastMap::default()));
 /// How many [`FREED`] has: with none, a making does not take its lock.
 static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -2443,8 +2468,8 @@ static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
-    FREED.lock().unwrap_or_else(|e| e.into_inner())
+fn freed() -> parking_lot::MutexGuard<'static, FastMap<u64, Freed>> {
+    FREED.lock()
 }
 
 /// Whether the host slot of the title slot at `handle` keeps showing what
@@ -2561,6 +2586,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
+#[allow(dead_code)]
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
@@ -2589,10 +2615,65 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     }
 }
 
+/// Batched [`handle_sent`] for a whole drain of `shows`, acquiring `REGISTRY`
+/// once instead of per-handle.
+pub(crate) fn handles_sent(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
+    let mut to_tell = Vec::new();
+    with_registry(|r| {
+        if r.waiting.is_empty() {
+            return;
+        }
+        for (handle, hosted) in shows {
+            let Some(waiting) = r.waiting.get_mut(handle) else { continue };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
+            let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+            if waiting.is_empty() {
+                r.waiting.remove(handle);
+            }
+            let Some(entry) = ahead.pop() else { continue };
+            add(HANDLE_PASSED, ahead.len() as u64);
+            for e in ahead {
+                e.hosted.leave();
+            }
+            let Some(shown) = r.entries.get_mut(handle) else {
+                entry.hosted.leave();
+                continue;
+            };
+            std::mem::replace(shown, entry).hosted.leave();
+            add(HANDLE_SENT, 1);
+            to_tell.push(*handle);
+        }
+    });
+    for handle in to_tell {
+        told(handle);
+    }
+}
+
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
+#[allow(dead_code)]
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
     with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+}
+
+/// Batched [`slots_showing`] for a set of unique mip handles, acquiring
+/// `REGISTRY` once instead of per-handle.
+pub(crate) fn slots_showing_batch(handles: &[u64]) -> Vec<u64> {
+    if handles.is_empty() {
+        return Vec::new();
+    }
+    with_registry(|r| {
+        let mut slots = Vec::new();
+        for &address in handles {
+            if let Some(v) = r.by_address.get(&address) {
+                slots.extend(v.iter().map(|(h, _)| *h));
+            }
+        }
+        slots
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -3634,26 +3715,45 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
+        // Fast path: when no uploads are pending (or all pending uploads are already read),
+        // drain mirrors/unbind/uploads in a single lock acquisition with zero Vec allocation.
+        enum Step {
+            Empty,
+            Done(Vec<Pending>, Vec<u64>, Vec<(u64, Arc<Hosted>)>),
+            Unread(Vec<Arc<Late>>),
         }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
+        let step = with_queue(|q| {
+            if q.uploads.is_empty() {
+                if q.mirrors.is_empty() && q.unbind.is_empty() {
+                    return Step::Empty;
+                }
+                q.bytes = 0;
+                return Step::Done(Vec::new(), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind));
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
+            let unread: Vec<Arc<Late>> = q
+                .uploads
+                .iter()
+                .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+                .map(|p| p.late.clone())
+                .collect();
+            if !unread.is_empty() {
+                return Step::Unread(unread);
             }
             q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Step::Done(
+                std::mem::take(&mut q.uploads),
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.unbind),
+            )
         });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        match step {
+            Step::Empty => return None,
+            Step::Done(p, m, u) => break (p, m, u),
+            Step::Unread(unread) => {
+                for late in &unread {
+                    read_late(late, true);
+                }
+            }
         }
     };
     add(DRAINS, 1);

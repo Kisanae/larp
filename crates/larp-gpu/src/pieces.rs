@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -152,7 +152,11 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    {
+        let mut shadows = SHADOWS.write();
+        SHADOWS_GEN.fetch_add(1, Ordering::Release);
+        *shadows = vec![None; slots as usize];
+    }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -320,7 +324,16 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
-static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+static SHADOWS: parking_lot::RwLock<Vec<Option<Arc<Shadow>>>> = parking_lot::RwLock::new(Vec::new());
+/// Bumped under `SHADOWS.write()` whenever a slot changes, invalidating each
+/// thread's local [`PIECE_CACHE`] so hot binds take zero locks and zero shared
+/// `Arc` refcount traffic.
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static PIECE_CACHE: std::cell::RefCell<(u64, Vec<Option<std::rc::Rc<Arc<Shadow>>>>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -367,7 +380,8 @@ impl State {
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                        let mut shadows = SHADOWS.write();
+                        SHADOWS_GEN.fetch_add(1, Ordering::Release);
                         for s in slot..slot + b.slots {
                             self.taken[s as usize] = false;
                             if let Some(e) = shadows.get_mut(s as usize) {
@@ -446,7 +460,8 @@ impl State {
         });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
-            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            let mut shadows = SHADOWS.write();
+            SHADOWS_GEN.fetch_add(1, Ordering::Release);
             for s in slot..slot + slots {
                 self.taken[s as usize] = true;
                 if let Some(e) = shadows.get_mut(s as usize) {
@@ -930,15 +945,51 @@ pub(crate) fn released(system: usize, len: usize) {
 
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
-/// range or in a slot with no buffer.
+/// range or in a slot with no buffer. Uses a per-thread cache keyed by
+/// [`SHADOWS_GEN`] so recording threads take no lock and do no shared `Arc`
+/// refcount writes on the steady-state path.
 #[track_caller]
-pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
+pub(crate) fn answer_found(address: u64) -> Option<crate::shadow::Found> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let slot = slot_of(address) as usize;
+    let epoch = SHADOWS_GEN.load(Ordering::Acquire);
+    let found = PIECE_CACHE.with_borrow(|(cached_epoch, slots)| {
+        if *cached_epoch == epoch {
+            slots.get(slot).and_then(|s| s.as_ref()).map(|rc| crate::shadow::Found::Kept(std::rc::Rc::clone(rc)))
+        } else {
+            None
+        }
+    });
+    let result = match found {
+        Some(f) => Some(f),
+        None => {
+            let shadows = SHADOWS.read();
+            let now_epoch = SHADOWS_GEN.load(Ordering::Acquire);
+            let shadow = shadows.get(slot).and_then(|s| s.as_ref()).cloned();
+            drop(shadows);
+            PIECE_CACHE.with_borrow_mut(|(cached_epoch, slots)| {
+                if *cached_epoch != now_epoch {
+                    slots.clear();
+                    *cached_epoch = now_epoch;
+                }
+                if let Some(s) = shadow {
+                    if slots.len() <= slot {
+                        slots.resize(slot + 1, None);
+                    }
+                    let rc = std::rc::Rc::new(s);
+                    let out = std::rc::Rc::clone(&rc);
+                    slots[slot] = Some(rc);
+                    Some(crate::shadow::Found::Kept(out))
+                } else {
+                    None
+                }
+            })
+        }
+    };
     #[cfg(feature = "diagnostics")]
-    {
+    if result.is_some() {
         ANSWERED.note(std::panic::Location::caller(), 1);
         if let Some(s) = state().as_mut()
             && let Some(address) = s.at(address).map(|(a, _)| *a)
@@ -947,7 +998,14 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
             p.bound = true;
         }
     }
-    shadow
+    result
+}
+
+/// [`answer_found`], returning a shared `Arc<Shadow>`.
+#[allow(dead_code)]
+#[track_caller]
+pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
+    answer_found(address).map(crate::shadow::Found::shared)
 }
 
 /// Diagnostics: an address of the arena reached the card with no piece

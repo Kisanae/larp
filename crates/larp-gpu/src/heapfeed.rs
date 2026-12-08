@@ -52,7 +52,8 @@
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use parking_lot::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -266,14 +267,14 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+fn feed() -> parking_lot::MutexGuard<'static, Feed> {
+    FEED.lock()
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now),
-        Err(_) => return,
+        Some(mut feed) => feed.staging.trim(finished, now),
+        None => return,
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
@@ -386,7 +387,51 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        let at = (from - start) as u64;
         let len = (to - from) as u64;
+        // Exact, zero-gap coalescing with the immediately preceding queued copy
+        // (under FEED lock, before any GPU command list has seen it):
+        // 1) Touching append: write right after last's exact unaligned end in the
+        //    same arena and extend `last.len`, avoiding 16B padding and an extra
+        //    Queued entry / CopyBufferRegion call.
+        // 2) Contained overwrite on the very last copy: overwrite the exact bytes
+        //    in-place in the staging arena without queuing an overlapping copy.
+        if let Some(last) = self.queued.last_mut()
+            && let Some(arena_idx) = last.arena
+        {
+            let coalesced_ptr = if last.at.checked_add(last.len) == Some(at) {
+                self.staging
+                    .try_extend_last(arena_idx, last.offset + last.len, len)
+                    .map(|p| (p, true))
+            } else if at >= last.at && at.saturating_add(len) <= last.at.saturating_add(last.len) {
+                self.staging
+                    .slice_ptr(arena_idx, last.offset + (at - last.at), len)
+                    .map(|p| (p, false))
+            } else {
+                None
+            };
+            if let Some((data, extended)) = coalesced_ptr {
+                #[cfg(feature = "diagnostics")]
+                if let Some(model) = &mut self.model {
+                    let beside = &mut model[from - start..to - start];
+                    take(from, beside.as_mut_ptr(), to - from);
+                    // SAFETY: `data` is mapped upload memory of `to - from` bytes,
+                    // apart from the model.
+                    unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+                    if extended {
+                        last.len += len;
+                    }
+                    QUEUED.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                take(from, data, to - from);
+                if extended {
+                    last.len += len;
+                }
+                QUEUED.store(true, Ordering::Release);
+                return Ok(());
+            }
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
@@ -398,10 +443,12 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        QUEUED.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -661,23 +708,45 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            // Fast path: check sorted `cards_own` without heap-allocating a Vec
+            // when `[from, to)` does not intersect any card-owned range (the
+            // overwhelming majority of ~6,500 announcements per frame).
+            let first_overlap = feed.cards_own.partition_point(|&(_, b)| b <= from);
+            let overlaps_own = feed.cards_own.get(first_overlap).is_some_and(|&(a, _)| a < to);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+            if !overlaps_own {
+                match feed.queue(start, from, to, &mut made) {
                     Ok(()) => {
-                        kept += b - a;
+                        kept = to - from;
                         count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                        count(2 * event as usize + 1, (to - from) as u64);
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                            follow.stated(from, to, event, model, start);
                         }
                     }
                     Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        wanted = Some((want, from));
+                    }
+                }
+            } else {
+                let pieces = outside(from, to, &feed.cards_own[first_overlap..]);
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -2058,7 +2127,7 @@ mod tests {
                 while !stop.load(Ordering::Acquire) {
                     if f.flag.load(Ordering::Acquire) {
                         let batch = {
-                            let mut q = f.queue.lock().unwrap();
+                            let mut q = f.queue.lock();
                             f.flag.store(false, Ordering::Release);
                             if q.is_empty() {
                                 continue;
@@ -2079,7 +2148,7 @@ mod tests {
             let f = Arc::clone(&feed);
             producers.push(std::thread::spawn(move || {
                 for i in 0..ITEMS_PER_PRODUCER {
-                    let mut q = f.queue.lock().unwrap();
+                    let mut q = f.queue.lock();
                     let at = ((tid * ITEMS_PER_PRODUCER + i) as u64) * 256;
                     // Exercise both the coalescing branch (no flag write) and the empty -> non-empty branch.
                     if let Some(prev) = q.last_mut()
@@ -2110,7 +2179,7 @@ mod tests {
         // `flag` MUST be true (never hidden behind `false`).
         if feed.flag.load(Ordering::Acquire) {
             let batch = {
-                let mut q = feed.queue.lock().unwrap();
+                let mut q = feed.queue.lock();
                 feed.flag.store(false, Ordering::Release);
                 std::mem::take(&mut *q)
             };
@@ -2119,7 +2188,7 @@ mod tests {
         }
 
         assert!(
-            feed.queue.lock().unwrap().is_empty(),
+            feed.queue.lock().is_empty(),
             "non-empty queue was hidden behind QUEUED == false"
         );
         assert!(!feed.flag.load(Ordering::Acquire));

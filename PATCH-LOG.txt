@@ -1,0 +1,65 @@
+larp-gpu-pack (v1.2.6-rc.1) Source Snapshot
+===========================================
+HEAD commit : b9cb396d397d80b2a01a406f47c896b07491a205
+Branch      : gpu-shader-pack
+Upstream tag: v1.2.6-rc.1 (6e1c82a249eb1ccbfc7827e426aa54cdb86d12d6)
+Matches exe : bin/larp-gpu-pack.exe (SHA256: 465653735553045BE2C909C52D7420B715F4A0783C5B69ED9774FBFF0135C370)
+
+Build command (Windows PowerShell, Rust release + Full LTO + PGO):
+  $env:CARGO_PROFILE_RELEASE_LTO='fat'
+  $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
+  $env:RUSTFLAGS='-C target-cpu=native -C profile-use=<merged.profdata> -C llvm-args=-pgo-warn-missing-function=false'
+  cargo build --release -p larp
+
+(For a portable x86-64-v3 build without PGO, replace RUSTFLAGS with: -C target-cpu=x86-64-v3)
+
+Commits above v1.2.6-rc.1 (6e1c82a249eb1ccbfc7827e426aa54cdb86d12d6..HEAD):
+----------------------------------------------
+b9cb396 Merge tag 'v1.2.6-rc.1' into gpu-shader-pack
+294d571 perf(host): port PR #2456 1072769 dedicated COMPUTE scatter_queue
+c63d8bc perf(host): port PR #2456 ac0faf5 hybrid <=4KiB scatter + 3-way fence sync (with LARP_HEAP_SCATTER=0/1 toggle)
+08c2fb3 perf(host): default LARP_HEAP_SCATTER to off (opt-in via =1) for COPY DMA overlap
+5e8d702 fix(xefg,host): use UI_MODE_AUTO for XeFG 3.0.2 and sync heap_scatter on GRAPHICS
+d75b81e Apply PR #2422 (Intel XeSS 2x FG) and enable on native Windows NVIDIA/AMD/Intel GPUs
+bcc1238 Apply PR #1444 (RT BLAS VRAM slab + coalesced RT barriers)
+078394c Port PR #2253 copy-before-texture overlap on top of #2456 + #2581
+49f699b Apply PR #2456 (GPU compute fed-heap buffer scatter)
+dbee8b0 Fix parking_lot lock calls in heapfeed unit tests
+16819e3 Wire SubmitPool + batched texevents/mips in host.rs and update manifest identity
+d234eb0 Port opt-v123 list.rs, heapfeed.rs, queue.rs CPU wins
+b0c0f0a Port 8 clean opt-v123 CPU optimizations (shadow AVX2, staging, descriptor, texevents, mips, pieces, tablefill)
+53f82eb Apply PR #2699
+9eee002 Apply PR #2697
+61f542a Merge origin/main (v1.2.5-rc.1) preserving byte-identical larp-shader
+499cd1b Fix merge integration: opt/buffer_tests/execute_own
+e714959 Apply PR #773 (LARP_MESH_LS32)
+26075d2 Apply PR #772 (LARP_W32_BARRIER_OPT, W32_BARRIERS=8192)
+b49e8cf Apply PR #484 (LARP_HOST_FLOAT)
+0de582c Apply PR #759 (SM 6.2 Native FP16, NATIVE_F16=4096)
+62d27f8 Apply PR #782 (LICM=512, BARRIERS=1024, HOIST=2048)
+8fbe765 Apply PR #1511 (FINITE_MUL bit 256)
+0995f26 Apply PR #1509
+fb0758f Apply PR #1960
+805daec Merge branch 'perf/placement-bg-core-isolation' into gpu-shader-pack
+fa48317 Merge branch 'perf/overlay-squeeze-and-upload-pool' into gpu-shader-pack
+ab61894 Merge branch 'perf/dsp-avx2-fma' into gpu-shader-pack
+18b4a69 Merge branch 'perf/draw-watch-buckets' into gpu-shader-pack
+e38378e Merge remote-tracking branch 'origin/pr-2581' into gpu-shader-pack
+2dbbd1e Merge remote-tracking branch 'origin/pr-2691' into gpu-shader-pack
+d1a0905 Merge remote-tracking branch 'origin/pr-2692' into gpu-shader-pack
+e2374a5 Merge remote-tracking branch 'origin/pr-2586' into gpu-shader-pack
+79826eb fix(hle): polish placement/dstorage docs, unpin oversized explicit workers, and count bg binds
+bf2c92f fix(hle/placement): restrict default background isolation to lower EfficiencyClass cores
+08438cf perf(shader,gpu): pack raw-view alignment shift into SLOT_TABLES to eliminate t253 loads
+a9b6172 test(hle/placement): cover uniform-class dual-CCD and multi-group/empty-mask fallbacks
+9ef0090 perf(shader): vectorize s_buffer_load_dwordx2/x4/x8/x16 raw buffer loads
+6740724 fix(gpu): address PR #2581 review feedback (opt-in switch, ordering, barriers)
+9c8abfa fix(gpu/overlay): evict idle incompatible upload slots on resize
+3ddf94d test(gpu/overlay): add cold/steady-state upload pool test and squeeze microbenchmark
+2e5ab08 perf(gpu/overlay): flatten squeeze taps, skip unused RGB copy, and pool upload buffers
+e902f10 perf(dsp): runtime AVX2+FMA complex multiply-accumulate in partitioned convolution
+10a5e85 perf(hle): isolate dstorage and XMA decoder onto non-frame cores on hybrid/dual-CCD CPUs
+97cac1b perf(gpu): deduplicate watched ranges in Picks::slots_meeting without per-pass allocation
+a7012c2 perf(gpu): index Picks::by_watch with 1 MiB spatial buckets
+a9e4ce6 perf(gpu): coalesce pre-submission GRAPHICS helper lists into ExecuteCommandLists batch
+fd435c3 fix(shader): use Rule::LanePairs for remaining tiled shadow variants on wave32

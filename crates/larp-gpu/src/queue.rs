@@ -42,7 +42,7 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: parking_lot::Mutex<Vec<Held>>,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -116,7 +116,7 @@ enum Held {
 /// The queues that hold something (their addresses). A queue is taken off
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
-static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static WAITING: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -133,7 +133,7 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// narrower lock would free no one to send. It also keeps a queue from
 /// being freed while a pass reads it from its copy of [`WAITING`]
 /// ([`release`]).
-static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RELEASING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// Set when a speculative `release_held(false, _)` sees `RELEASING` busy and
 /// returns without blocking; the current holder re-checks after its pass.
 static RECHECK: AtomicBool = AtomicBool::new(false);
@@ -162,7 +162,7 @@ pub(crate) enum Releaser {
 static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
-fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+fn releasing(by: Releaser) -> parking_lot::MutexGuard<'static, ()> {
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -203,7 +203,7 @@ fn watch_values() {
     crate::host::frame_thread();
     loop {
         {
-            let mut stands = lock(&STANDS_AT_VALUE.0);
+            let mut stands = STANDS_AT_VALUE.0.lock().unwrap_or_else(|e| e.into_inner());
             while !*stands {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
@@ -211,11 +211,11 @@ fn watch_values() {
         }
         std::thread::sleep(VALUE_WATCH);
         // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
+        let met = WAITING.try_lock().is_some_and(|waiting| {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_some_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
             })
         });
         if met {
@@ -235,7 +235,7 @@ fn watch_values() {
 /// Says whether a queue stands at an unmet wait for a memory value
 /// ([`STANDS_AT_VALUE`]), and starts the thread that watches for it.
 fn stands_at_value(stands: bool) {
-    let mut now = lock(&STANDS_AT_VALUE.0);
+    let mut now = STANDS_AT_VALUE.0.lock().unwrap_or_else(|e| e.into_inner());
     if *now == stands {
         return;
     }
@@ -252,8 +252,8 @@ fn stands_at_value(stands: bool) {
     }
 }
 
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(mutex: &parking_lot::Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    mutex.lock()
 }
 
 // Queues wait for fences, and a list is cut into host lists at its waits
@@ -546,9 +546,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     let mut guard = if opt && !all && !matches!(by, Releaser::Fence | Releaser::Present) {
         RECHECK.store(true, Ordering::SeqCst);
         match RELEASING.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Some(g) => g,
+            None => return,
         }
     } else {
         releasing(by)
@@ -561,9 +560,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             break;
         }
         guard = match RELEASING.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => break,
+            Some(g) => g,
+            None => break,
         };
     }
 }
@@ -595,14 +593,14 @@ fn release_held_at_present(late: bool) {
 /// good (the title's synchronous texture read-back does, in three runs).
 /// Looks without waiting: a lock found held is said.
 pub(crate) fn held_report() -> Vec<String> {
-    let Ok(waiting) = WAITING.try_lock() else {
+    let Some(waiting) = WAITING.try_lock() else {
         return vec!["queues: the list of waiting queues is locked".into()];
     };
     let mut lines = Vec::new();
     for &q in waiting.iter() {
         // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
         let queue = unsafe { &*(q as *const Queue) };
-        let Ok(held) = queue.held.try_lock() else {
+        let Some(held) = queue.held.try_lock() else {
             lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
             continue;
         };

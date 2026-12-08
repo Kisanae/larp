@@ -460,7 +460,13 @@ fn translation_settings() -> [u8; 32] {
     crate::descriptor::host::probe_view_limit();
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&[
+        u8::from(larp_shader::emit::host_uses_wave32()),
+        u8::from(larp_shader::emit::w32_barrier_opt()),
+        larp_shader::emit::mesh_ls32() as u8,
+        u8::from(larp_shader::emit::host_native16()),
+    ]);
+    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {

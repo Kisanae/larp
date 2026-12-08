@@ -505,10 +505,10 @@ struct Mips {
     store: Store,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static MIPS: parking_lot::Mutex<Option<Mips>> = parking_lot::Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIPS.lock();
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -533,15 +533,15 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS: parking_lot::Mutex<Vec<Op>> = parking_lot::Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *OPS.lock())
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -794,6 +794,21 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    // Pre-create the placed D3D12 texture unlocked when a change has no
+    // DirectStorage reads (e.g. mip-drop Op::Copy), so Host::mips_send
+    // does not block the single-threaded submit path on CreatePlacedResource.
+    let precreate = with_mips(|m| {
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let c = r.changes.iter().rev().find(|c| !c.issued)?;
+        if c.open == 0 && !c.found {
+            c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
+        } else {
+            None
+        }
+    });
+    if let Some(hosted) = precreate {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1082,6 +1097,11 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                // Pre-create the placed D3D12 texture on the background streaming worker
+                // so Host::mips_send does not block the single-threaded submit path.
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1530,7 +1550,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = OPS.lock();
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
 }
@@ -1986,6 +2006,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                     )
                 });
             }
+            if d.upload.is_some() {
+                // Pre-create the placed D3D12 texture on this streaming thread
+                // (outside MIPS/OPS locks) so Host::mips_send doesn't block
+                // the single-threaded submit path on CreatePlacedResource.
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
@@ -2013,7 +2039,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queued = OPS.lock();
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
@@ -2255,6 +2281,7 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
+#[allow(dead_code)]
 pub(crate) fn sent(handle: u64) {
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
@@ -2262,6 +2289,23 @@ pub(crate) fn sent(handle: u64) {
         {
             l.unsent = None;
             l.sent = true;
+        }
+    });
+}
+
+/// Batched [`sent`] for a whole drain of `shows`, acquiring `MIPS` once.
+pub(crate) fn sent_batch(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
+    with_mips(|m| {
+        for &(handle, _) in shows {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }

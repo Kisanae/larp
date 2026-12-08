@@ -44,8 +44,8 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -192,10 +192,16 @@ struct Card {
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// True while `dirty` may be non-empty, allowing `card_dirty` to skip
+    /// locking clean buffers.
+    has_dirty: AtomicBool,
     /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// True while `sent` may be non-empty, allowing `card_dirty` to skip
+    /// locking `sent` on clean buffers with no in-flight send notes.
+    has_sent: AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -248,10 +254,10 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
-const CARD_LEAST: u64 = 1 << 20;
+const CARD_LEAST: u64 = 256 << 10;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
-const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST: u64 = 2048 << 20;
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -444,12 +450,26 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .card
             .as_ref()
             .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.retain(|s| s.2 > fetched);
-                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
-                ranges
+                let is_dirty = c.has_dirty.load(Ordering::Acquire);
+                let has_sent = c.has_sent.load(Ordering::Acquire);
+                if !is_dirty && !has_sent {
+                    return Vec::new();
+                }
+                if is_dirty {
+                    let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                    let ranges = std::mem::take(&mut *dirty);
+                    c.has_dirty.store(false, Ordering::Release);
+                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                    sent.retain(|s| s.2 > fetched);
+                    sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                    c.has_sent.store(!sent.is_empty(), Ordering::Release);
+                    ranges
+                } else {
+                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                    sent.retain(|s| s.2 > fetched);
+                    c.has_sent.store(!sent.is_empty(), Ordering::Release);
+                    Vec::new()
+                }
             })
             .unwrap_or_default();
         if !ranges.is_empty() {
@@ -785,8 +805,8 @@ const NOT_WATCHED: u8 = 2;
 // Only the first or last unequal chunk needs a byte-wise search.
 const DIFF_CHUNK: usize = 32;
 
-/// Where `a` and `b` first differ within their common length.
-fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+/// Scalar reference implementation of [`first_difference`].
+fn first_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -797,8 +817,8 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
 }
 
-/// Where `a` and `b` last differ within their common length.
-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+/// Scalar reference implementation of [`last_difference`].
+fn last_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -811,6 +831,180 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         .zip(&b_chunks[chunk])
         .rposition(|(x, y)| x != y)
         .map(|i| chunk * DIFF_CHUNK + i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn first_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+
+    let len = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+
+    while i + 128 <= len {
+        unsafe {
+            let c0 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(i) as *const __m256i),
+                _mm256_loadu_si256(pb.add(i) as *const __m256i),
+            );
+            let c1 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(i + 32) as *const __m256i),
+                _mm256_loadu_si256(pb.add(i + 32) as *const __m256i),
+            );
+            let c2 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(i + 64) as *const __m256i),
+                _mm256_loadu_si256(pb.add(i + 64) as *const __m256i),
+            );
+            let c3 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(i + 96) as *const __m256i),
+                _mm256_loadu_si256(pb.add(i + 96) as *const __m256i),
+            );
+            let all = _mm256_and_si256(_mm256_and_si256(c0, c1), _mm256_and_si256(c2, c3));
+            if _mm256_movemask_epi8(all) != -1i32 {
+                let m0 = !(_mm256_movemask_epi8(c0) as u32);
+                if m0 != 0 {
+                    return Some(i + m0.trailing_zeros() as usize);
+                }
+                let m1 = !(_mm256_movemask_epi8(c1) as u32);
+                if m1 != 0 {
+                    return Some(i + 32 + m1.trailing_zeros() as usize);
+                }
+                let m2 = !(_mm256_movemask_epi8(c2) as u32);
+                if m2 != 0 {
+                    return Some(i + 64 + m2.trailing_zeros() as usize);
+                }
+                let m3 = !(_mm256_movemask_epi8(c3) as u32);
+                return Some(i + 96 + m3.trailing_zeros() as usize);
+            }
+        }
+        i += 128;
+    }
+
+    while i + 32 <= len {
+        unsafe {
+            let c = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(i) as *const __m256i),
+                _mm256_loadu_si256(pb.add(i) as *const __m256i),
+            );
+            let m = !(_mm256_movemask_epi8(c) as u32);
+            if m != 0 {
+                return Some(i + m.trailing_zeros() as usize);
+            }
+        }
+        i += 32;
+    }
+
+    while i < len {
+        unsafe {
+            if *pa.add(i) != *pb.add(i) {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn last_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+
+    let len = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut end = len;
+
+    while end >= 128 {
+        let base = end - 128;
+        unsafe {
+            let c0 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(base) as *const __m256i),
+                _mm256_loadu_si256(pb.add(base) as *const __m256i),
+            );
+            let c1 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(base + 32) as *const __m256i),
+                _mm256_loadu_si256(pb.add(base + 32) as *const __m256i),
+            );
+            let c2 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(base + 64) as *const __m256i),
+                _mm256_loadu_si256(pb.add(base + 64) as *const __m256i),
+            );
+            let c3 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(base + 96) as *const __m256i),
+                _mm256_loadu_si256(pb.add(base + 96) as *const __m256i),
+            );
+            let all = _mm256_and_si256(_mm256_and_si256(c0, c1), _mm256_and_si256(c2, c3));
+            if _mm256_movemask_epi8(all) != -1i32 {
+                let m3 = !(_mm256_movemask_epi8(c3) as u32);
+                if m3 != 0 {
+                    return Some(base + 96 + (31 - m3.leading_zeros() as usize));
+                }
+                let m2 = !(_mm256_movemask_epi8(c2) as u32);
+                if m2 != 0 {
+                    return Some(base + 64 + (31 - m2.leading_zeros() as usize));
+                }
+                let m1 = !(_mm256_movemask_epi8(c1) as u32);
+                if m1 != 0 {
+                    return Some(base + 32 + (31 - m1.leading_zeros() as usize));
+                }
+                let m0 = !(_mm256_movemask_epi8(c0) as u32);
+                return Some(base + (31 - m0.leading_zeros() as usize));
+            }
+        }
+        end = base;
+    }
+
+    while end >= 32 {
+        let base = end - 32;
+        unsafe {
+            let c = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(base) as *const __m256i),
+                _mm256_loadu_si256(pb.add(base) as *const __m256i),
+            );
+            let m = !(_mm256_movemask_epi8(c) as u32);
+            if m != 0 {
+                return Some(base + (31 - m.leading_zeros() as usize));
+            }
+        }
+        end = base;
+    }
+
+    while end > 0 {
+        end -= 1;
+        unsafe {
+            if *pa.add(end) != *pb.add(end) {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+/// Where `a` and `b` first differ within their common length.
+fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified at runtime above.
+        return unsafe { first_difference_avx2(a, b) };
+    }
+    first_difference_scalar(a, b)
+}
+
+/// Where `a` and `b` last differ within their common length.
+fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified at runtime above.
+        return unsafe { last_difference_avx2(a, b) };
+    }
+    last_difference_scalar(a, b)
 }
 
 /// The unit shader writes are looked for and put back in.
@@ -3178,6 +3372,7 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+        card.has_dirty.store(true, Ordering::Release);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -3398,16 +3593,16 @@ struct Entry {
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+static BUFFERS: parking_lot::RwLock<BTreeMap<(u64, usize), Entry>> = parking_lot::RwLock::new(BTreeMap::new());
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
-fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+fn buffers() -> parking_lot::RwLockReadGuard<'static, Buffers> {
+    BUFFERS.read()
 }
 
-fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+fn buffers_mut() -> parking_lot::RwLockWriteGuard<'static, Buffers> {
+    let map = BUFFERS.write();
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
@@ -3441,6 +3636,11 @@ struct Kept {
     until: u64,
     end: u64,
     copy: std::rc::Rc<Arc<Shadow>>,
+    /// If the buffer entry belongs to an in-class `bufobj::Object`, the entry
+    /// stays valid only while `object.in_class()` remains true.
+    object: Option<Arc<crate::bufobj::Object>>,
+    /// Precomputed check for [`note_small`] (only true for small mirrored copies).
+    small: bool,
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3476,7 +3676,7 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 16;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -3508,21 +3708,48 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
-/// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
-fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
+/// Whether a kept answer of the calling thread already confirms a registered
+/// buffer holds `[address, end)`.
+fn has_kept(address: u64, end: u64) -> bool {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+        kept.iter().any(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
+    })
+}
+
+/// The copy a kept answer of the calling thread gives for `[address, end)`,
+/// if one does. Promotes the hit toward index 0 so the hottest buffers
+/// (e.g. the fed heap) match on the first check.
+fn kept_found(address: u64, end: u64) -> Option<Found> {
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        let idx = kept.iter().position(|k| {
+            k.opened == opened
+                && k.from <= address
+                && address < k.until
+                && end <= k.end
+                && k.object.as_ref().is_none_or(|o| o.in_class())
+        })?;
+        if idx > 0 {
+            kept.swap(0, idx);
+        }
+        let k = &kept[0];
+        if k.small {
+            note_small(&k.copy);
+        }
+        #[cfg(feature = "diagnostics")]
+        if k.copy.fed {
+            KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Found::Kept(std::rc::Rc::clone(&k.copy)))
     })
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
 /// change has ended, with their copies; with none ended and no place free,
-/// in the place of the oldest.
-fn keep(answer: Kept) {
+/// in the place of the oldest. Returns a thread-local clone of the kept copy.
+fn keep(answer: Kept) -> std::rc::Rc<Arc<Shadow>> {
+    let copy = std::rc::Rc::clone(&answer.copy);
     KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
         kept.retain(|k| k.opened == answer.opened);
         if kept.len() < KEPT {
@@ -3533,6 +3760,7 @@ fn keep(answer: Kept) {
             *next = (*next + 1) % KEPT;
         }
     });
+    copy
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
@@ -3813,15 +4041,15 @@ struct Sends {
     staging: crate::staging::Staging,
 }
 
-static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
+static OWNED_SENDS: parking_lot::Mutex<Sends> = parking_lot::Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
-        Ok(mut sends) => sends.staging.trim(finished, now),
-        Err(_) => return,
+        Some(mut sends) => sends.staging.trim(finished, now),
+        None => return,
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
@@ -3869,8 +4097,8 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
-) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
-    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+) -> Result<(parking_lot::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
+    let mut sends = OWNED_SENDS.lock();
     let piece = sends.staging.cut_from(len, made)?;
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, piece))
@@ -3886,7 +4114,7 @@ fn first_sends(
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sends = OWNED_SENDS.lock();
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
@@ -3927,7 +4155,7 @@ fn no_upload(shadow: &Shadow) {
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
 fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
+    mut sends: parking_lot::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
@@ -3998,7 +4226,7 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = OWNED_SENDS.lock();
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
@@ -4042,9 +4270,10 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
-    // A piece's address (`crate::pieces`): its buffer's host copy object.
+    // A piece's address (`crate::pieces`): its buffer's host copy object,
+    // answered from the calling thread's piece cache with no lock or shared Arc bounce.
     if crate::pieces::holds(address, len) {
-        return crate::pieces::answer(address).map(Found::Shared);
+        return crate::pieces::answer_found(address);
     }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
@@ -4052,12 +4281,10 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
-        #[cfg(feature = "diagnostics")]
-        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        return Some(Found::Kept(copy));
+    // Any title buffer asked about by the thread before, the table as it was
+    // then: the same copy, with no lock taken and no shared Arc refcount write.
+    if let Some(copy) = kept_found(address, end) {
+        return Some(copy);
     }
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
@@ -4067,7 +4294,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    lookup_found(address, len, end)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -4218,7 +4445,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     }
     let Some(end) = base.checked_add(width) else { return width };
     // (A kept answer: a registered buffer holds it.)
-    if kept(base, end, |_| ()).is_some() {
+    if has_kept(base, end) {
         return width;
     }
     let map = buffers();
@@ -4468,7 +4695,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup_found(address: u64, len: u64, end: u64) -> Option<Found> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -4480,34 +4707,40 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
-                return missed(map, address, end, len);
+                return missed(map, address, end, len).map(Found::Shared);
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
-                    #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
-                        opened: OPENED.load(Ordering::Acquire),
-                        from,
-                        until,
-                        end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
-                }
-                match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
-                    // One that left its class: once its uploaded copy is
-                    // replaced (below), the mirrored copy.
-                    Some(_) if shadow.uploaded.is_some() => {}
-                    _ => {
+                let keep_object = match &entry.object {
+                    // A buffer object in its class: valid while `in_class()` holds.
+                    Some(object) if object.in_class() => Some(Some(Arc::clone(object))),
+                    // One that left its class whose uploaded copy must be replaced.
+                    Some(_) if shadow.uploaded.is_some() => None,
+                    // No buffer object, or already transitioned to its mirrored copy.
+                    _ => Some(None),
+                };
+                if let Some(object) = keep_object {
+                    let small = !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST;
+                    if small {
                         note_small(shadow);
-                        return Some(shadow.clone());
                     }
+                    #[cfg(feature = "diagnostics")]
+                    if entry.object.is_none() && shadow.fed {
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if from < until {
+                        let rc = keep(Kept {
+                            opened: OPENED.load(Ordering::Acquire),
+                            from,
+                            until,
+                            end: entry.end,
+                            copy: std::rc::Rc::new(shadow.clone()),
+                            object,
+                            small,
+                        });
+                        return Some(Found::Kept(rc));
+                    }
+                    return Some(Found::Shared(shadow.clone()));
                 }
             }
             let bytes = entry.end - key.0;
@@ -4569,7 +4802,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 drop(map);
                 lost(copy);
                 note_small(&shadow);
-                return Some(shadow);
+                return Some(Found::Shared(shadow));
             }
             // A taken buffer whose title memory holds bytes the CPU wrote
             // (read here: a close may have said so since the plan) and a
@@ -4621,7 +4854,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
-            return Some(copy);
+            return Some(Found::Shared(copy));
         }
     }
 }
@@ -4692,7 +4925,9 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 staging: buffer,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
+                has_dirty: AtomicBool::new(false),
                 sent: Mutex::default(),
+                has_sent: AtomicBool::new(false),
                 size,
             };
             (on_card, Some(card))
@@ -5222,5 +5457,71 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn avx2_diff_matches_scalar_across_lengths_and_positions() {
+        use crate::shadow::{first_difference, first_difference_scalar, last_difference, last_difference_scalar};
+        let lengths: [usize; 18] = [0, 1, 2, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 513];
+        for &len in &lengths {
+            let a: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(37) ^ 0x5A) as u8).collect();
+            let mut b = a.clone();
+
+            assert_eq!(first_difference(&a, &b), first_difference_scalar(&a, &b));
+            assert_eq!(last_difference(&a, &b), last_difference_scalar(&a, &b));
+            assert_eq!(first_difference(&a, &b), None);
+            assert_eq!(last_difference(&a, &b), None);
+
+            let positions: Vec<usize> = if len <= 260 {
+                (0..len).collect()
+            } else {
+                let mut p = Vec::new();
+                for &k in &[0, 1, 31, 32, 33, 63, 64, 95, 96, 127, 128, 129, 255, 256, len / 2, len - 129, len - 128, len - 33, len - 32, len - 2, len - 1] {
+                    if k < len {
+                        p.push(k);
+                    }
+                }
+                p
+            };
+
+            for &pos in &positions {
+                b[pos] ^= 0xFF;
+                assert_eq!(first_difference(&a, &b), Some(pos));
+                assert_eq!(last_difference(&a, &b), Some(pos));
+                assert_eq!(first_difference(&a, &b), first_difference_scalar(&a, &b));
+                assert_eq!(last_difference(&a, &b), last_difference_scalar(&a, &b));
+                b[pos] ^= 0xFF;
+            }
+
+            if len >= 2 {
+                let (lo, hi) = (0, len - 1);
+                b[lo] ^= 0x01;
+                b[hi] ^= 0x80;
+                assert_eq!(first_difference(&a, &b), Some(lo));
+                assert_eq!(last_difference(&a, &b), Some(hi));
+                assert_eq!(first_difference(&a, &b), first_difference_scalar(&a, &b));
+                assert_eq!(last_difference(&a, &b), last_difference_scalar(&a, &b));
+                b[lo] ^= 0x01;
+                b[hi] ^= 0x80;
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_diff_handles_unaligned_and_mismatched_lengths() {
+        use crate::shadow::{first_difference, first_difference_scalar, last_difference, last_difference_scalar};
+        let a: Vec<u8> = (0..1024).map(|i| (i & 0xFF) as u8).collect();
+        let mut b = a.clone();
+        b[300] ^= 0x10;
+        b[777] ^= 0x20;
+
+        for shift_a in 0..7usize {
+            for shift_b in 0..7usize {
+                let sa = &a[shift_a..shift_a + 900];
+                let sb = &b[shift_b..shift_b + 850];
+                assert_eq!(first_difference(sa, sb), first_difference_scalar(sa, sb));
+                assert_eq!(last_difference(sa, sb), last_difference_scalar(sa, sb));
+            }
+        }
     }
 }

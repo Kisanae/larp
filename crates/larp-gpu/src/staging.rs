@@ -30,9 +30,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::host;
 
 /// Bytes of an upload arena.
-const ARENA: u64 = 16 << 20;
+const ARENA: u64 = 32 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+const ARENA_PIECE_MOST: u64 = 8 << 20;
 const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -51,8 +51,10 @@ pub(crate) struct Piece {
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
-    /// Bytes cut since it was last (re)started.
+    /// Bytes cut since it was last (re)started (16-byte aligned).
     used: u64,
+    /// Exact unaligned byte end of the last cut piece (for touching extends).
+    last_end: u64,
     usage: Usage,
 }
 
@@ -120,10 +122,12 @@ impl Staging {
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].as_mut().unwrap().used = 0;
+            let a = self.arenas[i].as_mut().unwrap();
+            a.used = 0;
+            a.last_end = 0;
             self.current = Some(i);
         }
-        Ok(self.cut_current(piece))
+        Ok(self.cut_current(len, piece))
     }
 
     /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
@@ -144,7 +148,7 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, last_end: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -155,7 +159,7 @@ impl Staging {
         if !self.has_room(piece) {
             self.current = Some(i);
         }
-        Ok(self.cut_current(piece))
+        Ok(self.cut_current(len, piece))
     }
 
     /// [`Staging::cut_with`] of `made` where there is some and it holds the
@@ -177,16 +181,52 @@ impl Staging {
     }
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
-    /// room for it.
-    fn cut_current(&mut self, piece: u64) -> Piece {
+    /// room for it. `raw_len` is the unaligned caller length so a touching
+    /// copy immediately after can extend in-place without 16-byte padding gaps.
+    fn cut_current(&mut self, raw_len: u64, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
         let at = a.used;
         a.used += piece;
+        a.last_end = at + raw_len;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+    }
+
+    /// Extends the most recent cut from `arena` in-place by `extra` bytes when
+    /// `arena` is still current, its exact unaligned end equals `expected_end`,
+    /// and the arena has room. Keeps `usage.waiting` unchanged (one queued copy).
+    pub(crate) fn try_extend_last(&mut self, arena: usize, expected_end: u64, extra: u64) -> Option<*mut u8> {
+        if self.current != Some(arena) {
+            return None;
+        }
+        let a = self.arenas.get_mut(arena)?.as_mut()?;
+        if a.last_end != expected_end {
+            return None;
+        }
+        let new_end = expected_end.checked_add(extra)?;
+        let new_used = new_end.max(1).next_multiple_of(16);
+        if new_used > ARENA {
+            return None;
+        }
+        a.last_end = new_end;
+        a.used = new_used;
+        // SAFETY: `expected_end + extra <= new_used <= ARENA`.
+        Some(unsafe { a.data.add(expected_end as usize) })
+    }
+
+    /// Returns a writable pointer at `offset` inside a live `arena` (for exact
+    /// in-place overwrite of an unsent last queued copy).
+    pub(crate) fn slice_ptr(&self, arena: usize, offset: u64, len: u64) -> Option<*mut u8> {
+        let a = self.arenas.get(arena)?.as_ref()?;
+        let end = offset.checked_add(len)?;
+        if end > a.last_end || end > ARENA {
+            return None;
+        }
+        // SAFETY: `offset + len <= ARENA` inside the arena's mapping.
+        Some(unsafe { a.data.add(offset as usize) })
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
