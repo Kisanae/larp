@@ -1716,6 +1716,11 @@ struct Picks {
     /// multiple buckets or disjoint `changes` intervals in [`Picks::slots_meeting`],
     /// avoiding fresh per-pass heap allocations.
     seen_watches: crate::host::FastSet<(u64, u64)>,
+    /// Whether the bucket index is kept and queried
+    /// ([`crate::perf_flags::watch_buckets`]; `LARP_WATCH_BUCKETS=0` runs the
+    /// linear scan the index replaced). Set once per pass; while it is off
+    /// nothing is indexed, so `by_bucket` and `large_watches` stay empty.
+    buckets: bool,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1814,6 +1819,17 @@ impl Picks {
     /// multi-change duplicates).
     fn slots_meeting(&mut self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
         if changes.is_empty() || self.by_watch.is_empty() {
+            return;
+        }
+        if !self.buckets {
+            // `LARP_WATCH_BUCKETS=0`: the linear scan this index replaced, so
+            // one binary A/Bs the two. `put`/`take` index nothing while it is
+            // off, so the buckets below are empty anyway.
+            for (watch, at) in &self.by_watch {
+                if meets(changes, *watch) {
+                    out.extend(at.iter().copied());
+                }
+            }
             return;
         }
         for &watch in &self.large_watches {
@@ -1917,7 +1933,7 @@ impl Picks {
         } else {
             false
         };
-        if emptied {
+        if emptied && self.buckets {
             self.unindex_watch(was.watch);
         }
         Some(was)
@@ -1950,7 +1966,7 @@ impl Picks {
                 true
             }
         };
-        if is_new {
+        if is_new && self.buckets {
             self.index_watch(watch);
         }
         self.slots.insert(slot, picked);
@@ -3883,6 +3899,9 @@ impl State {
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
+        // Set once per pass, from a value read once per process: the index is
+        // never half built, whichever way the switch is left.
+        picks.buckets = crate::perf_flags::watch_buckets();
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
@@ -7794,6 +7813,7 @@ mod watch_bucket_tests {
     #[test]
     fn picks_slots_meeting_matches_linear_reference() {
         let mut picks = Picks::default();
+        picks.buckets = true;
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = || -> u64 {
             seed ^= seed << 13;
@@ -7844,6 +7864,7 @@ mod watch_bucket_tests {
     #[test]
     fn slots_meeting_dedups_multi_bucket_watch_across_multiple_changes() {
         let mut picks = Picks::default();
+        picks.buckets = true;
         // A 4 MiB watched range starting halfway into bucket 0 spans 5 buckets
         // (buckets 0..=4) while staying <= WATCH_LARGE.
         let watch = (512 << 10, (512 << 10) + WATCH_LARGE);
@@ -7868,5 +7889,56 @@ mod watch_bucket_tests {
         picks.slots_meeting(&changes, &mut got);
         assert_eq!(got.len(), 64);
         assert_eq!(picks.seen_watches.capacity(), cap_after_first);
+    }
+
+    #[test]
+    fn slots_meeting_without_buckets_is_the_linear_scan() {
+        // `LARP_WATCH_BUCKETS=0`: the same seed and queries as the reference
+        // test, with the index off. Nothing is indexed and the answers are
+        // the linear scan's.
+        let mut picks = Picks::default();
+        picks.buckets = false;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for slot in 0..600u32 {
+            let base = (next() % 64) << 19;
+            let len = match slot % 10 {
+                0 => (5 + (next() % 8)) << 20,
+                1 => (1 + (next() % 4)) << 20,
+                _ => 64 + (next() % (1 << 19)),
+            };
+            picks.put(slot, Picked { copy: None, watch: (base, base + len), entry: None });
+        }
+        for slot in (0..600u32).step_by(4) {
+            picks.take(slot);
+        }
+        assert!(picks.by_bucket.is_empty(), "nothing is indexed while the switch is off");
+        assert!(picks.large_watches.is_empty(), "nothing is indexed while the switch is off");
+        for _ in 0..200 {
+            let n_changes = 1 + (next() % 8) as usize;
+            let mut raw = Vec::with_capacity(n_changes);
+            for _ in 0..n_changes {
+                let s = (next() % 64) << 19;
+                let l = 1 + (next() % (6 << 20));
+                raw.push((s, s + l));
+            }
+            let changes = joined(raw);
+            let mut got = Vec::new();
+            picks.slots_meeting(&changes, &mut got);
+            got.sort_unstable();
+            let mut expected = Vec::new();
+            for (watch, at) in &picks.by_watch {
+                if meets(&changes, *watch) {
+                    expected.extend(at.iter().copied());
+                }
+            }
+            expected.sort_unstable();
+            assert_eq!(got, expected);
+        }
     }
 }

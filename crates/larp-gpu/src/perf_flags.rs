@@ -57,6 +57,20 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Whether `Picks` keeps and queries its 1 MiB bucket index of `by_watch`
+/// (`crates::draw`); off, the pass runs the linear scan the index replaced and
+/// indexes nothing. Temporary A/B switch: default on, to be removed once the
+/// index is verified on the hardware that reported a regression.
+#[inline]
+pub(crate) fn watch_buckets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_WATCH_BUCKETS",
+        "by_watch 1 MiB bucket index (off: the linear scan it replaced)",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
